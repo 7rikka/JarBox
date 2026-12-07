@@ -226,21 +226,27 @@ export default function App() {
   useEffect(() => {
     let un: (() => void) | undefined;
     let disposed = false;
-    getCurrentWebview()
-      .onDragDropEvent((event) => {
-        const p = event.payload;
-        if (p.type === "over") setDragging(true);
-        else if (p.type === "leave") setDragging(false);
-        else if (p.type === "drop") {
-          setDragging(false);
-          void importPaths(p.paths);
-        }
-      })
-      .then((u) => {
-        if (disposed) u();
-        else un = u;
-      })
-      .catch(() => {});
+    // 拖拽事件依赖 WebView 元信息，环境异常时会同步抛错；一旦抛出，
+    // React 会把整棵树卸载成白屏，所以这里必须自己吞掉，拖拽失效不影响主界面。
+    try {
+      getCurrentWebview()
+        .onDragDropEvent((event) => {
+          const p = event.payload;
+          if (p.type === "over") setDragging(true);
+          else if (p.type === "leave") setDragging(false);
+          else if (p.type === "drop") {
+            setDragging(false);
+            void importPaths(p.paths);
+          }
+        })
+        .then((u) => {
+          if (disposed) u();
+          else un = u;
+        })
+        .catch(() => {});
+    } catch {
+      /* 拖拽不可用时，仍然可以用「导入 JAR」按钮 */
+    }
     return () => {
       disposed = true;
       un?.();

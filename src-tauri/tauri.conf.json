@@ -22,6 +22,7 @@
         "resizable": true,
         "decorations": true,
         "dragDropEnabled": true,
+        "dataDirectory": "webview2",
         "theme": "Light",
         "backgroundColor": "#f5f6f9"
       }

@@ -6,7 +6,21 @@
     <title>JarBox · JAR 服务管理器</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <!-- 脚本还没跑起来时的占位，避免用户只看到白屏 -->
+      <div
+        style="
+          height: 100vh;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font: 14px/1.6 'Segoe UI', 'Microsoft YaHei', sans-serif;
+          color: #6b7280;
+        "
+      >
+        正在加载 JarBox…
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -11,7 +11,8 @@ export default defineConfig({
   },
   envPrefix: ["VITE_", "TAURI_"],
   build: {
-    target: "chrome105",
+    // 服务器上的 WebView2 可能比较旧，降到 chrome87 换取更宽的兼容性
+    target: "chrome87",
     minify: "esbuild",
     sourcemap: false,
   },
