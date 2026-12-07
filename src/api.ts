@@ -15,6 +15,8 @@ import type {
   ServiceStat,
   ServiceView,
   Store,
+  UpdateDownload,
+  UpdateInfo,
 } from "./types";
 
 export const api = {
@@ -40,6 +42,9 @@ export const api = {
     logSplitByDay?: boolean;
     logSplitBySize?: boolean;
     logSplitSizeMb?: number;
+    uiScale?: number;
+    logDefaultLines?: number;
+    autoCheckUpdate?: boolean;
     defaultJdk?: string;
   }) => invoke<SaveResult>("update_settings", { patch }),
   detectJava: (path: string) => invoke<JavaInfo>("detect_java", { path }),
@@ -64,6 +69,18 @@ export const api = {
   listJarEntries: (jarPath: string) => invoke<JarEntry[]>("list_jar_entries", { jarPath }),
   readJarEntry: (jarPath: string, name: string) =>
     invoke<JarEntryContent>("read_jar_entry", { jarPath, name }),
+  /** 探测 JAR 里可用的 Spring profile */
+  listJarProfiles: (jarPath: string) => invoke<string[]>("list_jar_profiles", { jarPath }),
+  /** 扫描 JAR 附近可能存在的日志文件 */
+  nearbyLogs: (jarPath: string, logDir: string) =>
+    invoke<LogFileInfo[]>("nearby_logs", { jarPath, logDir }),
+  /** 读取日志目录之外的日志文件 */
+  readLogPath: (p: {
+    path: string;
+    keyword: string;
+    levels: string[];
+    limit: number;
+  }) => invoke<LogResult>("read_log_path", p),
   listLogs: (serviceId: string) => invoke<LogFileInfo[]>("list_logs", { serviceId }),
   readLog: (p: {
     serviceId: string;
@@ -76,7 +93,18 @@ export const api = {
   setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
   quitApp: () => invoke<void>("quit_app"),
   openDataDir: () => invoke<void>("open_data_dir"),
+  /** 查有没有新版本 */
+  checkUpdate: () => invoke<UpdateInfo>("check_update"),
+  /** 下载新版本（便携版 exe） */
+  downloadUpdate: (url: string, sha256: string) =>
+    invoke<UpdateDownload>("download_update", { url, sha256 }),
+  /** 替换当前程序并重启 */
+  applyUpdate: (file: string) => invoke<void>("apply_update", { file }),
 };
+
+/** 下载进度 */
+export const onUpdateProgress = (cb: (p: { received: number; total: number }) => void) =>
+  listen<{ received: number; total: number }>("update-progress", (e) => cb(e.payload));
 
 export const onServiceExit = (
   cb: (payload: { id: string; name: string; code: number | null }) => void

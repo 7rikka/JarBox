@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -47,7 +47,9 @@ pub fn java_binary(input: &str) -> Result<PathBuf, String> {
     Err(format!("未在 {} 中找到 java 可执行文件", raw))
 }
 
-/// 执行 java -version 获取版本信息
+/// 执行 java -version 获取版本信息。
+/// 最多等 8 秒：某些服务器上 java -version 会一直不返回（网络盘、加密软件、
+/// 代理 agent 等），不设超时的话整个检测会永远卡在「检测中…」。
 pub fn detect_java(input: &str) -> JavaInfo {
     let bin = match java_binary(input) {
         Ok(b) => b,
@@ -62,30 +64,80 @@ pub fn detect_java(input: &str) -> JavaInfo {
     };
     let mut cmd = Command::new(&bin);
     cmd.arg("-version");
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     no_window(&mut cmd);
-    match cmd.output() {
-        Ok(out) => {
-            let raw = if out.stderr.is_empty() { out.stdout } else { out.stderr };
-            let (text, _) = decode_bytes(&raw);
-            let version = text
-                .lines()
-                .map(|l| l.trim())
-                .find(|l| !l.is_empty())
-                .unwrap_or("")
-                .to_string();
-            JavaInfo {
-                ok: true,
-                version,
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return JavaInfo {
+                ok: false,
+                version: String::new(),
                 binary: bin.to_string_lossy().to_string(),
-                message: "Java 可用".to_string(),
+                message: format!("执行 java -version 失败: {}", e),
             }
         }
-        Err(e) => JavaInfo {
+    };
+
+    // 两路输出分别读，避免管道写满导致子进程卡住
+    let out_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            Err(_) => break,
+        }
+    }
+
+    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+
+    if timed_out {
+        return JavaInfo {
             ok: false,
             version: String::new(),
             binary: bin.to_string_lossy().to_string(),
-            message: format!("执行 java -version 失败: {}", e),
-        },
+            message: "java -version 8 秒没有响应，已终止检测（JDK 可能损坏或位于网络盘）".to_string(),
+        };
+    }
+
+    let raw = if stderr.is_empty() { stdout } else { stderr };
+    let (text, _) = decode_bytes(&raw);
+    let version = text
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string();
+    JavaInfo {
+        ok: true,
+        version,
+        binary: bin.to_string_lossy().to_string(),
+        message: "Java 可用".to_string(),
     }
 }
 

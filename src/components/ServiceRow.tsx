@@ -92,6 +92,11 @@ export function ServiceRow({
             <span className={`chip ${svc.jdkOk ? "" : "chip-warn"}`} title={svc.jdkPath || "未配置"}>
               {jdkName}
             </span>
+            {svc.profile && (
+              <span className="chip chip-profile" title="运行时启用的 profile">
+                {svc.profile}
+              </span>
+            )}
           </div>
           <span className="svc-jar" title={svc.jarPath}>
             {basename(svc.jarPath)}

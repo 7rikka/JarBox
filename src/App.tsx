@@ -34,6 +34,8 @@ function blankService(jarPath: string, jdkId: string): Service {
     jdkId,
     jvmArgs: "",
     programArgs: "",
+    profile: "",
+    logDir: "",
     workDir: "",
     note: "",
     createdAt: "",
@@ -108,6 +110,30 @@ export default function App() {
   useEffect(() => {
     void loadBoot();
   }, [loadBoot]);
+
+  // 界面缩放：改根元素的 zoom，文字和控件一起放大缩小
+  useEffect(() => {
+    const scale = boot?.store.uiScale ?? 100;
+    document.documentElement.style.setProperty("zoom", String(scale / 100));
+  }, [boot?.store.uiScale]);
+
+  // 启动时自动检查更新（只提示，不自动下载）
+  useEffect(() => {
+    if (!boot?.store.autoCheckUpdate) return;
+    let alive = true;
+    api
+      .checkUpdate()
+      .then((info) => {
+        if (!alive || !info.hasUpdate) return;
+        notify(`发现新版本 v${info.latest}，可在「设置 → 关于」里下载安装`);
+      })
+      .catch(() => {
+        /* 查不到就当没这回事，不打扰用户 */
+      });
+    return () => {
+      alive = false;
+    };
+  }, [boot?.store.autoCheckUpdate, notify]);
 
   // 状态轮询
   useEffect(() => {
@@ -673,12 +699,14 @@ export default function App() {
             setDialog(undefined);
             setView("settings");
           }}
+          notify={notify}
         />
       )}
 
       {logTarget && (
         <LogViewer
           service={logTarget}
+          defaultLines={boot.store.logDefaultLines}
           notify={notify}
           onClose={() => setLogTarget(null)}
         />

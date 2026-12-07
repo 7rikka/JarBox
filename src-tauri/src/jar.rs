@@ -87,6 +87,176 @@ pub fn read_entry(path: &str, name: &str, max_bytes: usize) -> Result<JarEntryCo
     })
 }
 
+/// 从配置文件名里认 profile：`application-dev.yml` → `dev`
+fn profile_from_file_name(base: &str) -> Option<String> {
+    let lower = base.to_lowercase();
+    let stem = lower
+        .strip_suffix(".yml")
+        .or_else(|| lower.strip_suffix(".yaml"))
+        .or_else(|| lower.strip_suffix(".properties"))
+        .or_else(|| lower.strip_suffix(".conf"))
+        .or_else(|| lower.strip_suffix(".xml"))
+        .unwrap_or(&lower);
+    for prefix in ["application-", "bootstrap-"] {
+        if let Some(rest) = stem.strip_prefix(prefix) {
+            let p = rest.trim();
+            if !p.is_empty() {
+                return Some(p.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 取 `key: value` / `key=value` 里的 value 部分
+fn value_after_key(line: &str, key: &str) -> Option<String> {
+    let idx = line.find(key)?;
+    let rest = line[idx + key.len()..].trim_start();
+    let rest = rest
+        .strip_prefix(':')
+        .or_else(|| rest.strip_prefix('='))
+        .unwrap_or(rest);
+    let v = rest.trim();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.trim_matches('"').trim_matches('\'').to_string())
+    }
+}
+
+/// 把 `dev,test` 这样的值拆开
+fn push_profile_list(out: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let p = part.trim().trim_matches('"').trim_matches('\'');
+        if p.is_empty() || p.starts_with("${") {
+            continue;
+        }
+        if !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
+}
+
+/// 从配置文本里找 spring.profiles.active / include。
+/// 同时支持 `spring.profiles.active: dev` 这种一行写法，
+/// 以及 YAML 里 spring → profiles → active 的嵌套写法。
+fn parse_active_profiles(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_spring = false;
+    let mut spring_indent = 0usize;
+    let mut in_profiles = false;
+    let mut profiles_indent = 0usize;
+
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+
+        // 一行写法：spring.profiles.active: dev / spring.profiles.active=dev
+        if let Some(v) = value_after_key(trimmed, "spring.profiles.active")
+            .or_else(|| value_after_key(trimmed, "spring.profiles.include"))
+        {
+            push_profile_list(&mut out, &v);
+            continue;
+        }
+
+        if trimmed == "spring:" {
+            in_spring = true;
+            spring_indent = indent;
+            in_profiles = false;
+            continue;
+        }
+        if in_spring && indent <= spring_indent {
+            in_spring = false;
+            in_profiles = false;
+        }
+        if in_spring && trimmed == "profiles:" {
+            in_profiles = true;
+            profiles_indent = indent;
+            continue;
+        }
+        if in_profiles && indent <= profiles_indent {
+            in_profiles = false;
+        }
+        if in_profiles {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let k = k.trim();
+                if k == "active" || k == "include" {
+                    push_profile_list(&mut out, v);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 探测 JAR 里可用的 profile：
+/// 1) 带 profile 的配置文件名（application-dev.yml / bootstrap-test.properties …）
+/// 2) 主配置里写死的 spring.profiles.active / include
+pub fn list_profiles(path: &str) -> Result<Vec<String>, String> {
+    let file = File::open(path).map_err(|e| format!("无法打开文件: {}", e))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("不是有效的 JAR/ZIP 文件: {}", e))?;
+    let mut found: Vec<String> = Vec::new();
+
+    for i in 0..archive.len() {
+        let entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().to_string();
+        let base = name.rsplit('/').next().unwrap_or("").to_string();
+        if let Some(p) = profile_from_file_name(&base) {
+            if !found.iter().any(|x| x == &p) {
+                found.push(p);
+            }
+        }
+    }
+
+    // 主配置里写死的 profile
+    for i in 0..archive.len() {
+        let mut entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().to_string();
+        let base = name.rsplit('/').next().unwrap_or("").to_lowercase();
+        if !matches!(
+            base.as_str(),
+            "application.yml"
+                | "application.yaml"
+                | "application.properties"
+                | "bootstrap.yml"
+                | "bootstrap.yaml"
+                | "bootstrap.properties"
+        ) {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if entry.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let (text, _) = crate::proc::decode_bytes(&buf);
+        for p in parse_active_profiles(&text) {
+            if !found.iter().any(|x| x == &p) {
+                found.push(p);
+            }
+        }
+    }
+
+    found.sort();
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +293,70 @@ mod tests {
         let p = std::env::temp_dir().join("jarbox-bad.jar");
         std::fs::write(&p, b"not a zip").unwrap();
         assert!(list_entries(p.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn finds_profile_in_file_name() {
+        assert_eq!(profile_from_file_name("application-dev.yml").as_deref(), Some("dev"));
+        assert_eq!(profile_from_file_name("application-prod.yaml").as_deref(), Some("prod"));
+        assert_eq!(
+            profile_from_file_name("bootstrap-test.properties").as_deref(),
+            Some("test")
+        );
+        // 不带 profile 的普通配置不算
+        assert!(profile_from_file_name("application.yml").is_none());
+        assert!(profile_from_file_name("application.properties").is_none());
+    }
+
+    #[test]
+    fn parses_active_profile_from_yaml() {
+        let text = "spring:\n  profiles:\n    active: dev\n  application:\n    name: demo\n";
+        assert_eq!(parse_active_profiles(text), vec!["dev".to_string()]);
+    }
+
+    #[test]
+    fn parses_active_profile_inline_and_properties() {
+        let yml = "spring.profiles.active: dev, test\n";
+        assert_eq!(
+            parse_active_profiles(yml),
+            vec!["dev".to_string(), "test".to_string()]
+        );
+        let props = "server.port=8080\nspring.profiles.active=prod\n";
+        assert_eq!(parse_active_profiles(props), vec!["prod".to_string()]);
+        // 注释里的不算
+        assert!(parse_active_profiles("# spring.profiles.active: dev\n").is_empty());
+        // 占位符忽略
+        assert!(parse_active_profiles("spring.profiles.active: ${PROFILE}\n").is_empty());
+    }
+
+    #[test]
+    fn lists_profiles_of_a_jar() {
+        // 现造一个带 profile 的 jar：文件名带 profile 的配置 + 主配置里写死的 active
+        let path = std::env::temp_dir().join(format!("jarbox-prof-{}.jar", uuid::Uuid::new_v4()));
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, body) in [
+                (
+                    "BOOT-INF/classes/application-dev.yml",
+                    "server:\n  port: 8081\n",
+                ),
+                (
+                    "BOOT-INF/classes/application-prod.yml",
+                    "server:\n  port: 8082\n",
+                ),
+                ("BOOT-INF/classes/application.yml", "spring:\n  profiles:\n    active: dev\n"),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                std::io::Write::write_all(&mut zw, body.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let profiles = list_profiles(path.to_str().unwrap()).unwrap();
+        assert!(profiles.contains(&"dev".to_string()), "{:?}", profiles);
+        assert!(profiles.contains(&"prod".to_string()), "{:?}", profiles);
+        let _ = std::fs::remove_file(&path);
     }
 }

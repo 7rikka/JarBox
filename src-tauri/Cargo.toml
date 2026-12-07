@@ -1,6 +1,6 @@
 [package]
 name = "jarbox"
-version = "1.0.2"
+version = "1.0.3"
 description = "JarBox - 本地 JAR 服务管理器"
 authors = ["JarBox"]
 license = "MIT"
@@ -26,6 +26,8 @@ uuid = { version = "1", features = ["v4"] }
 zip = "2"
 encoding_rs = "0.8"
 sysinfo = "0.40"
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip", "json"] }
+ring = "0.17"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

@@ -26,6 +26,12 @@ pub struct Service {
     pub jvm_args: String,
     #[serde(default)]
     pub program_args: String,
+    /// 运行时启用的配置 profile（如 dev / prod），启动时以 --spring.profiles.active 传入
+    #[serde(default)]
+    pub profile: String,
+    /// 自定义日志目录；留空则用 JAR 同级的 logs 目录
+    #[serde(default)]
+    pub log_dir: String,
     #[serde(default)]
     pub work_dir: String,
     #[serde(default)]
@@ -65,6 +71,15 @@ pub struct Store {
     /// 按大小分割的阈值（MB）
     #[serde(default = "default_log_split_size_mb")]
     pub log_split_size_mb: u32,
+    /// 界面缩放百分比：100 是标准大小
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: u32,
+    /// 打开日志查看器时默认显示多少行
+    #[serde(default = "default_log_lines")]
+    pub log_default_lines: u32,
+    /// 启动时自动检查更新
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
     #[serde(default)]
     pub default_jdk: String,
 }
@@ -86,6 +101,16 @@ fn default_log_split_size_mb() -> u32 {
     50
 }
 
+/// 界面缩放默认 100%
+fn default_ui_scale() -> u32 {
+    100
+}
+
+/// 打开日志时默认显示 2000 行
+fn default_log_lines() -> u32 {
+    2000
+}
+
 impl Default for Store {
     fn default() -> Self {
         Self {
@@ -100,6 +125,9 @@ impl Default for Store {
             log_split_by_day: false,
             log_split_by_size: false,
             log_split_size_mb: default_log_split_size_mb(),
+            ui_scale: default_ui_scale(),
+            log_default_lines: default_log_lines(),
+            auto_check_update: true,
             default_jdk: String::new(),
         }
     }

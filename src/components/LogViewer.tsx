@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { LogFileInfo, LogResult, ServiceView } from "../types";
-import { formatBytes, lineLevel } from "../utils";
+import { formatBytes, errText, lineLevel } from "../utils";
 import { Modal } from "./Modal";
 import { CopyIcon, FolderIcon, RefreshIcon, SearchIcon, TerminalIcon } from "./Icons";
 
@@ -48,19 +48,25 @@ function readFontSize(): number {
 
 export function LogViewer({
   service,
+  defaultLines,
   onClose,
   notify,
 }: {
   service: ServiceView;
+  /** 打开时默认显示多少行（来自设置） */
+  defaultLines?: number;
   onClose: () => void;
   notify: (msg: string, type?: "info" | "error") => void;
 }) {
   const [files, setFiles] = useState<LogFileInfo[]>([]);
   const [file, setFile] = useState("");
+  /** 日志目录之外找到的日志（如 nohup.out），选中后按完整路径读 */
+  const [external, setExternal] = useState("");
+  const [nearby, setNearby] = useState<LogFileInfo[]>([]);
   const [keyword, setKeyword] = useState("");
   const [applied, setApplied] = useState("");
   const [levels, setLevels] = useState<string[]>([]);
-  const [limit, setLimit] = useState(2000);
+  const [limit, setLimit] = useState(defaultLines && defaultLines > 0 ? defaultLines : 2000);
   const [data, setData] = useState<LogResult | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [autoScroll, setAutoScroll] = useState(true);
@@ -84,10 +90,21 @@ export function LogViewer({
         const cur = list.find((f) => f.isCurrent) || list[0];
         return cur ? cur.name : "";
       });
+      // 日志目录里啥都没有时，到 JAR 附近找找看有没有别的日志文件
+      if (!list.length) {
+        try {
+          setNearby(await api.nearbyLogs(service.jarPath, service.logDir));
+        } catch {
+          setNearby([]);
+        }
+      } else {
+        setNearby([]);
+      }
+      setError("");
     } catch (e) {
       setError(String(e));
     }
-  }, [service.id]);
+  }, [service.id, service.jarPath, service.logDir]);
 
   useEffect(() => {
     void loadFiles();
@@ -95,6 +112,24 @@ export function LogViewer({
 
   const fetchLog = useCallback(
     async (withLoading = false) => {
+      if (external) {
+        if (withLoading) setLoading(true);
+        try {
+          const r = await api.readLogPath({
+            path: external,
+            keyword: applied,
+            levels,
+            limit,
+          });
+          setData(r);
+          setError("");
+        } catch (e) {
+          setError(String(e));
+        } finally {
+          if (withLoading) setLoading(false);
+        }
+        return;
+      }
       if (!file) {
         setData(null);
         return;
@@ -116,7 +151,7 @@ export function LogViewer({
         if (withLoading) setLoading(false);
       }
     },
-    [service.id, file, applied, levels, limit]
+    [service.id, file, external, applied, levels, limit]
   );
 
   useEffect(() => {
@@ -142,6 +177,21 @@ export function LogViewer({
   useEffect(() => {
     selRef.current = hasSelection;
   }, [hasSelection]);
+
+  /** 打开日志目录：服务器上没有桌面环境时 explorer 可能啥也不干，
+   *  这时把路径复制到剪贴板，好让用户自己贴到服务器上打开。 */
+  async function openLogDir() {
+    try {
+      await api.openPath(service.logDir, true);
+    } catch (e) {
+      try {
+        await navigator.clipboard.writeText(service.logDir);
+        notify(`打不开目录，路径已复制：${errText(e)}`);
+      } catch {
+        notify(`打开目录失败：${errText(e)}`, "error");
+      }
+    }
+  }
 
   useEffect(() => {
     const onSelect = () => {
@@ -208,8 +258,11 @@ export function LogViewer({
             {files.map((f) => (
               <button
                 key={f.name}
-                className={`log-file ${f.name === file ? "active" : ""}`}
-                onClick={() => setFile(f.name)}
+                className={`log-file ${f.name === file && !external ? "active" : ""}`}
+                onClick={() => {
+                  setExternal("");
+                  setFile(f.name);
+                }}
                 title={f.path}
               >
                 <span className="lf-name">{f.name}</span>
@@ -220,11 +273,52 @@ export function LogViewer({
                 <span className="lf-time">{rangeLabel(f)}</span>
               </button>
             ))}
+            {files.length === 0 && nearby.length > 0 && (
+              <>
+                <div className="lf-section">其它位置找到的日志</div>
+                {nearby.map((f) => (
+                  <button
+                    key={f.path}
+                    className={`log-file ${f.path === external ? "active" : ""}`}
+                    onClick={() => {
+                      setFile("");
+                      setExternal(f.path);
+                    }}
+                    title={f.path}
+                  >
+                    <span className="lf-name">{f.name}</span>
+                    <span className="lf-meta">{formatBytes(f.size)}</span>
+                    <span className="lf-time">{shortTime(f.modified)}</span>
+                  </button>
+                ))}
+              </>
+            )}
           </div>
-          <button
-            className="btn ghost"
-            onClick={() => void api.openPath(service.logDir, true)}
-          >
+          {files.length === 0 && (
+            <div className="log-empty-hint">
+              <div>
+                JarBox 找日志的目录：
+                <code
+                  className="link-like"
+                  title="点击复制"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(service.logDir);
+                      notify("日志目录已复制");
+                    } catch {
+                      notify("复制失败", "error");
+                    }
+                  }}
+                >
+                  {service.logDir}
+                </code>
+              </div>
+              <p>
+                服务不是 JarBox 启动时，日志会写到别处。可以在服务配置里把「日志目录」指向真实位置。
+              </p>
+            </div>
+          )}
+          <button className="btn ghost" onClick={() => void openLogDir()}>
             <FolderIcon size={15} /> 打开日志目录
           </button>
         </aside>
@@ -360,6 +454,13 @@ export function LogViewer({
           >
             {loading && !data && <div className="empty-mini">加载中…</div>}
             {error && <div className="empty-mini error">{error}</div>}
+            {!error && !loading && !data && files.length === 0 && (
+              <div className="empty-mini">
+                {running
+                  ? "服务在运行，但日志目录里还没有文件——日志可能写在别处，看左侧提示。"
+                  : "这个服务还没有日志文件，启动后会自动写入。"}
+              </div>
+            )}
             {!error && data && visibleLines.length === 0 && (
               <div className="empty-mini">
                 {total === 0 ? "日志为空，启动服务后会自动写入" : "没有符合筛选条件的日志"}

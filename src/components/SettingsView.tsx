@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api } from "../api";
-import type { Bootstrap, JavaInfo, JdkConfig, Store } from "../types";
+import { api, onUpdateProgress } from "../api";
+import type { Bootstrap, JavaInfo, JdkConfig, Store, UpdateInfo } from "../types";
 import { basename, errText, uid } from "../utils";
 import {
   CheckIcon,
@@ -28,11 +28,24 @@ type Patch = {
   logSplitByDay?: boolean;
   logSplitBySize?: boolean;
   logSplitSizeMb?: number;
+  uiScale?: number;
+  logDefaultLines?: number;
+  autoCheckUpdate?: boolean;
   defaultJdk?: string;
 };
 
 const KEEP_OPTIONS = [5, 10, 20, 30, 40, 50];
 const LOG_SIZE_OPTIONS = [5, 10, 20, 50, 100, 200, 500];
+/** 界面缩放档位（百分比） */
+const SCALE_OPTIONS = [
+  { value: 90, label: "较小（90%）" },
+  { value: 100, label: "标准（100%）" },
+  { value: 110, label: "较大（110%）" },
+  { value: 125, label: "超大（125%）" },
+  { value: 140, label: "特大（140%）" },
+];
+/** 打开日志时默认显示多少行 */
+const LOG_LINE_OPTIONS = [100, 200, 300, 400, 500, 1000, 2000, 5000];
 
 export function SettingsView({
   boot,
@@ -56,6 +69,13 @@ export function SettingsView({
   const [logSplitByDay, setLogSplitByDay] = useState(boot.store.logSplitByDay ?? false);
   const [logSplitBySize, setLogSplitBySize] = useState(boot.store.logSplitBySize ?? false);
   const [logSplitSizeMb, setLogSplitSizeMb] = useState(boot.store.logSplitSizeMb ?? 50);
+  const [uiScale, setUiScale] = useState(boot.store.uiScale ?? 100);
+  const [logDefaultLines, setLogDefaultLines] = useState(boot.store.logDefaultLines ?? 2000);
+  const [autoCheckUpdate, setAutoCheckUpdate] = useState(boot.store.autoCheckUpdate ?? true);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [progress, setProgress] = useState({ received: 0, total: 0 });
   const [newPath, setNewPath] = useState("");
   const [versions, setVersions] = useState<Record<string, JavaInfo>>({});
   const [scanning, setScanning] = useState(false);
@@ -63,6 +83,50 @@ export function SettingsView({
   const [savedAt, setSavedAt] = useState("");
   /** 串行化：连点两下开关时也要按顺序落盘，避免后一次被前一次覆盖 */
   const chain = useRef<Promise<void>>(Promise.resolve());
+
+  // 下载进度
+  useEffect(() => {
+    let alive = true;
+    let dispose: (() => void) | undefined;
+    onUpdateProgress((p) => {
+      if (alive) setProgress(p);
+    }).then((f) => {
+      if (alive) dispose = f;
+      else f();
+    });
+    return () => {
+      alive = false;
+      dispose?.();
+    };
+  }, []);
+
+  async function checkUpdate(manual: boolean) {
+    setChecking(true);
+    try {
+      const info = await api.checkUpdate();
+      setUpdate(info);
+      if (info.hasUpdate) notify(`发现新版本 v${info.latest}`);
+      else if (manual) notify("已经是最新版本");
+    } catch (e) {
+      notify(`检查更新失败：${errText(e)}`, "error");
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  async function downloadUpdate() {
+    if (!update?.assetUrl) return;
+    setDownloading(true);
+    setProgress({ received: 0, total: update.size || 0 });
+    try {
+      const res = await api.downloadUpdate(update.assetUrl, update.sha256);
+      notify("下载完成，正在重启安装…");
+      await api.applyUpdate(res.path);
+    } catch (e) {
+      notify(`更新失败：${errText(e)}`, "error");
+      setDownloading(false);
+    }
+  }
 
   useEffect(() => {
     jdks.forEach((j) => {
@@ -100,6 +164,9 @@ export function SettingsView({
       setLogSplitByDay(b.store.logSplitByDay ?? false);
       setLogSplitBySize(b.store.logSplitBySize ?? false);
       setLogSplitSizeMb(b.store.logSplitSizeMb ?? 50);
+      setUiScale(b.store.uiScale ?? 100);
+      setLogDefaultLines(b.store.logDefaultLines ?? 2000);
+      setAutoCheckUpdate(b.store.autoCheckUpdate ?? true);
       onSaved(b.store, b.autostartEnabled);
     } catch {
       /* 拉取都失败就只能保持现状，别再弹错 */
@@ -130,6 +197,11 @@ export function SettingsView({
         if (patch.logSplitByDay !== undefined) setLogSplitByDay(res.store.logSplitByDay ?? false);
         if (patch.logSplitBySize !== undefined) setLogSplitBySize(res.store.logSplitBySize ?? false);
         if (patch.logSplitSizeMb !== undefined) setLogSplitSizeMb(res.store.logSplitSizeMb ?? 50);
+        if (patch.uiScale !== undefined) setUiScale(res.store.uiScale ?? 100);
+        if (patch.logDefaultLines !== undefined)
+          setLogDefaultLines(res.store.logDefaultLines ?? 2000);
+        if (patch.autoCheckUpdate !== undefined)
+          setAutoCheckUpdate(res.store.autoCheckUpdate ?? true);
 
         if (res.autostartWarning) {
           notify(`开机自启没生效：${res.autostartWarning}`, "error");
@@ -648,6 +720,85 @@ export function SettingsView({
         <header className="panel-head">
           <div className="panel-title">
             <span className="panel-ico">
+              <SlidersIcon size={16} />
+            </span>
+            <div>
+              <h2>界面与更新</h2>
+              <p>显示大小、日志默认行数，以及新版本检查</p>
+            </div>
+          </div>
+        </header>
+        <div className="panel-body">
+          <div className="toggle-row">
+            <div>
+              <b>界面缩放</b>
+              <span>调整整个程序里文字和控件的大小，改完立刻生效</span>
+            </div>
+            <select
+              className="select-mini"
+              value={uiScale}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                setUiScale(n);
+                commit({ uiScale: n });
+              }}
+            >
+              {SCALE_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="toggle-row">
+            <div>
+              <b>日志默认行数</b>
+              <span>打开日志窗口时先加载多少行；窗口里还能临时改</span>
+            </div>
+            <select
+              className="select-mini"
+              value={logDefaultLines}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                setLogDefaultLines(n);
+                commit({ logDefaultLines: n });
+              }}
+            >
+              {!LOG_LINE_OPTIONS.includes(logDefaultLines) && (
+                <option value={logDefaultLines}>最近 {logDefaultLines} 行</option>
+              )}
+              {LOG_LINE_OPTIONS.map((n) => (
+                <option key={n} value={n}>
+                  最近 {n} 行
+                </option>
+              ))}
+            </select>
+          </div>
+          <label className="toggle-row">
+            <div>
+              <b>启动时自动检查更新</b>
+              <span>打开 JarBox 时看一眼有没有新版本，只提示，不会自动下载</span>
+            </div>
+            <span className="switch">
+              <input
+                type="checkbox"
+                checked={autoCheckUpdate}
+                onChange={(e) => {
+                  const v = e.target.checked;
+                  setAutoCheckUpdate(v);
+                  commit({ autoCheckUpdate: v });
+                }}
+              />
+              <span />
+            </span>
+          </label>
+        </div>
+      </section>
+
+      <section className="panel">
+        <header className="panel-head">
+          <div className="panel-title">
+            <span className="panel-ico">
               <InfoIcon size={16} />
             </span>
             <div>
@@ -680,6 +831,43 @@ export function SettingsView({
               </button>
             </div>
           </div>
+          <div className="toggle-row">
+            <div>
+              <b>检查更新</b>
+              <span>
+                {update
+                  ? update.hasUpdate
+                    ? `发现新版本 v${update.latest}${update.publishedAt ? `（${update.publishedAt.slice(0, 10)}）` : ""}`
+                    : "当前已是最新版本"
+                  : "从 GitHub Release 查看有没有新版本"}
+              </span>
+            </div>
+            {update?.hasUpdate ? (
+              <button
+                className="btn primary"
+                onClick={() => void downloadUpdate()}
+                disabled={downloading}
+              >
+                {downloading
+                  ? `下载中 ${(progress.received / 1024 / 1024).toFixed(1)} MB`
+                  : "下载并安装"}
+              </button>
+            ) : (
+              <button
+                className="btn ghost"
+                onClick={() => void checkUpdate(true)}
+                disabled={checking}
+              >
+                {checking ? "检查中…" : "检查更新"}
+              </button>
+            )}
+          </div>
+          {update?.hasUpdate && (
+            <div className="field-hint">
+              {update.sha256 ? `校验值 SHA-256：${update.sha256}\n` : ""}
+              <pre className="update-notes">{update.notes}</pre>
+            </div>
+          )}
         </div>
       </section>
 

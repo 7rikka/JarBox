@@ -511,6 +511,11 @@ fn view_one(state: &AppState, id: &str) -> Option<ServiceView> {
 
 /// 日志与 JAR 同目录：<jar 所在目录>/logs
 fn log_dir_for(service: &Service) -> PathBuf {
+    // 服务里指定了日志目录就听它的（服务器上的服务常把日志写到别处）
+    let custom = service.log_dir.trim();
+    if !custom.is_empty() {
+        return PathBuf::from(custom);
+    }
     let jar = PathBuf::from(&service.jar_path);
     jar.parent()
         .map(|p| p.to_path_buf())
@@ -622,6 +627,19 @@ fn import_impl(state: &AppState, paths: Vec<String>) -> Result<Vec<String>, Stri
     Ok(out)
 }
 
+/// 把「运行 Profile」拼进程序参数。
+/// 选了 profile 就以它为准：先去掉参数里已有的 --spring.profiles.active，再补上选中的那个
+/// （命令行参数优先级高于 JVM 的 -D，两边都有时以这里为准）。
+pub fn build_program_args(program_args: &str, profile: &str) -> Vec<String> {
+    let mut args = proc::split_args(program_args);
+    let profile = profile.trim();
+    if !profile.is_empty() {
+        args.retain(|a| !a.starts_with("--spring.profiles.active"));
+        args.push(format!("--spring.profiles.active={}", profile));
+    }
+    args
+}
+
 fn start_impl(app: &AppHandle, state: &AppState, id: &str) -> Result<ServiceView, String> {
     {
         let running = state.running.lock().map_err(|e| e.to_string())?;
@@ -655,7 +673,8 @@ fn start_impl(app: &AppHandle, state: &AppState, id: &str) -> Result<ServiceView
     }
 
     let jvm_args = proc::split_args(&service.jvm_args);
-    let prog_args = proc::split_args(&service.program_args);
+    let prog_args = build_program_args(&service.program_args, &service.profile);
+    let prog_args_text = prog_args.join(" ");
     // 日志分割策略：两个开关都关时保持老行为（一次启动一个文件、直接写句柄）
     let policy = proc::LogPolicy {
         split_by_day: store.log_split_by_day,
@@ -672,7 +691,7 @@ fn start_impl(app: &AppHandle, state: &AppState, id: &str) -> Result<ServiceView
         java.to_string_lossy(),
         service.jvm_args.trim(),
         service.jar_path,
-        service.program_args.trim()
+        prog_args_text
     );
     let banner = format!(
         "===== JarBox · {} =====",
@@ -911,7 +930,35 @@ fn read_log_impl(
     if !path.is_file() {
         return Err(format!("日志文件不存在: {}", name));
     }
-    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    read_log_file_at(&path, keyword, levels, limit)
+}
+
+/// 读取任意一个日志文件（日志目录之外的也能读，比如 nohup.out）
+#[tauri::command]
+pub async fn read_log_path(
+    path: String,
+    keyword: String,
+    levels: Vec<String>,
+    limit: usize,
+) -> Result<LogResult, String> {
+    let p = PathBuf::from(path.trim());
+    if !p.is_file() {
+        return Err("日志文件不存在".to_string());
+    }
+    read_log_file_at(&p, &keyword, &levels, limit)
+}
+
+fn read_log_file_at(
+    path: &Path,
+    keyword: &str,
+    levels: &[String],
+    limit: usize,
+) -> Result<LogResult, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
     const MAX_READ: u64 = 32 * 1024 * 1024;
     let mut f = fs::File::open(&path).map_err(|e| format!("打开日志失败: {}", e))?;
@@ -1191,6 +1238,9 @@ pub struct SettingsPatch {
     pub log_split_by_day: Option<bool>,
     pub log_split_by_size: Option<bool>,
     pub log_split_size_mb: Option<u32>,
+    pub ui_scale: Option<u32>,
+    pub log_default_lines: Option<u32>,
+    pub auto_check_update: Option<bool>,
     pub default_jdk: Option<String>,
 }
 
@@ -1233,6 +1283,15 @@ fn apply_settings_patch(store: &mut Store, patch: SettingsPatch) -> Option<bool>
     if let Some(n) = patch.log_split_size_mb {
         store.log_split_size_mb = n.clamp(1, 4096);
     }
+    if let Some(n) = patch.ui_scale {
+        store.ui_scale = n.clamp(80, 150);
+    }
+    if let Some(n) = patch.log_default_lines {
+        store.log_default_lines = n.clamp(50, 50_000);
+    }
+    if let Some(v) = patch.auto_check_update {
+        store.auto_check_update = v;
+    }
     if let Some(v) = patch.autostart {
         store.autostart = v;
         return Some(v);
@@ -1274,14 +1333,20 @@ pub async fn update_settings(
     })
 }
 
+/// 检测 JDK 版本。放到阻塞线程里跑：java -version 可能很慢甚至卡住，
+/// 不能占着异步运行时的工作线程，否则其他命令（读日志、打开目录）都会排队不返回。
 #[tauri::command]
 pub async fn detect_java(path: String) -> Result<JavaInfo, String> {
-    Ok(proc::detect_java(&path))
+    tauri::async_runtime::spawn_blocking(move || Ok(proc::detect_java(&path)))
+        .await
+        .map_err(|e| format!("检测线程异常: {}", e))?
 }
 
 #[tauri::command]
 pub async fn scan_jdks() -> Result<Vec<JdkConfig>, String> {
-    Ok(scan_jdks_impl())
+    tauri::async_runtime::spawn_blocking(scan_jdks_impl)
+        .await
+        .map_err(|e| format!("扫描线程异常: {}", e))
 }
 
 #[tauri::command]
@@ -1314,6 +1379,7 @@ pub async fn upsert_service(
     s.work_dir = s.work_dir.trim().to_string();
     s.jvm_args = s.jvm_args.trim().to_string();
     s.program_args = s.program_args.trim().to_string();
+    s.profile = s.profile.trim().to_string();
     s.note = s.note.trim().to_string();
     {
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
@@ -1997,6 +2063,128 @@ pub async fn read_jar_entry(
     jar::read_entry(&jar_path, &name, 512 * 1024)
 }
 
+/// 探测 JAR 里可用的 Spring profile
+#[tauri::command]
+pub async fn list_jar_profiles(jar_path: String) -> Result<Vec<String>, String> {
+    jar::list_profiles(&jar_path)
+}
+
+/// 扫描 JAR 所在目录里可能的日志文件。
+/// 服务不是 JarBox 启动时（日志写在别处、或 nohup.out 这类文件），这里能帮着找到。
+#[tauri::command]
+pub async fn nearby_logs(jar_path: String, log_dir: String) -> Result<Vec<LogFileInfo>, String> {
+    Ok(scan_nearby_logs(&jar_path, &log_dir))
+}
+
+fn scan_nearby_logs(jar_path: &str, log_dir: &str) -> Vec<LogFileInfo> {
+    let jar = PathBuf::from(jar_path);
+    let log_dir_path = PathBuf::from(log_dir);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(p) = jar.parent() {
+        dirs.push(p.to_path_buf());
+    }
+    if let Some(p) = log_dir_path.parent() {
+        let p = p.to_path_buf();
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+
+    let mut out: Vec<LogFileInfo> = Vec::new();
+    for dir in dirs {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            if !path.is_file() {
+                continue;
+            }
+            // 日志目录里的文件由主列表负责，不重复
+            if path.parent() == Some(log_dir_path.as_path()) {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let lower = name.to_lowercase();
+            if !(lower.ends_with(".log") || lower.ends_with(".out") || lower.ends_with(".err")) {
+                continue;
+            }
+            let meta = match e.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            out.push(LogFileInfo {
+                name,
+                path: path.to_string_lossy().to_string(),
+                size: meta.len(),
+                modified,
+                is_current: false,
+                started_at: modified,
+                ended_at: modified,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out.truncate(40);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 更新
+// ---------------------------------------------------------------------------
+
+/// 查一下有没有新版本
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> Result<crate::update::UpdateInfo, String> {
+    let version = app.package_info().version.to_string();
+    tauri::async_runtime::spawn_blocking(move || crate::update::check(&version))
+        .await
+        .map_err(|e| format!("检查更新失败: {}", e))?
+}
+
+/// 下载新版本（便携版 exe），过程中通过 update-progress 事件汇报进度
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    url: String,
+    sha256: String,
+) -> Result<crate::update::DownloadResult, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序: {}", e))?;
+    let dest = crate::update::temp_path(&exe);
+    let emit_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::update::download(&url, &sha256, &dest, |received, total| {
+            let _ = emit_app.emit(
+                "update-progress",
+                serde_json::json!({ "received": received, "total": total }),
+            );
+        })
+    })
+    .await
+    .map_err(|e| format!("下载失败: {}", e))?
+}
+
+/// 用下载好的新版本替换当前程序并重启
+#[tauri::command]
+pub async fn apply_update(app: AppHandle, file: String) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序: {}", e))?;
+    crate::update::replace_and_restart(Path::new(file.trim()), &exe)?;
+    // 给新进程一点时间起来，再关掉自己
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    app.exit(0);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn list_logs(
     state: State<'_, AppState>,
@@ -2227,6 +2415,9 @@ mod tests {
             log_split_by_day: false,
             log_split_by_size: false,
             log_split_size_mb: 50,
+            ui_scale: 100,
+            log_default_lines: 2000,
+            auto_check_update: true,
             default_jdk: "a".to_string(),
         }
     }
@@ -2623,5 +2814,43 @@ mod tests {
                        "stopOnExit":true,"defaultJdk":""}"#;
         let s: Store = serde_json::from_str(json).unwrap();
         assert!(s.resume_on_start);
+    }
+
+    #[test]
+    fn program_args_get_the_selected_profile() {
+        // 没选 profile：原样保留用户自己写的参数
+        assert_eq!(
+            build_program_args("--server.port=8080", ""),
+            vec!["--server.port=8080".to_string()]
+        );
+        // 选了 profile：补上
+        assert_eq!(
+            build_program_args("--server.port=8080", "dev"),
+            vec![
+                "--server.port=8080".to_string(),
+                "--spring.profiles.active=dev".to_string()
+            ]
+        );
+        // 参数里已经写了 profile：以选中的为准，不能变成两个（Spring 会当成 dev,prod 一起启用）
+        let args = build_program_args("--spring.profiles.active=old --x=1", "prod");
+        assert_eq!(
+            args,
+            vec![
+                "--x=1".to_string(),
+                "--spring.profiles.active=prod".to_string()
+            ]
+        );
+        assert_eq!(args.iter().filter(|a| a.starts_with("--spring.profiles.active")).count(), 1);
+    }
+
+    #[test]
+    fn old_store_gets_new_defaults() {
+        // 老配置里没有这些新字段，反序列化后要用默认值，不能报错
+        let json = r#"{"workDir":"D:/w","jdks":[],"services":[],"autostart":true,
+                       "stopOnExit":true,"defaultJdk":""}"#;
+        let s: Store = serde_json::from_str(json).unwrap();
+        assert_eq!(s.ui_scale, 100);
+        assert_eq!(s.log_default_lines, 2000);
+        assert!(s.auto_check_update);
     }
 }

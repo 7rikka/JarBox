@@ -6,6 +6,7 @@ mod model;
 mod port;
 mod proc;
 mod store;
+mod update;
 
 use model::{AppState, JdkConfig};
 use std::collections::HashMap;
@@ -138,6 +139,11 @@ pub fn run() {
             // 开机自启：与配置保持同步（release 构建生效）
             let _ = commands::apply_autostart(app.handle(), autostart);
 
+            // 清掉上次更新留下的 .old 备份
+            if let Ok(exe) = std::env::current_exe() {
+                update::cleanup_old(&exe);
+            }
+
             // 认领上一次会话遗留的 Java 进程（管理器退出时未停止的服务）
             let dead = {
                 let st = app.state::<AppState>();
@@ -215,6 +221,12 @@ pub fn run() {
             commands::list_jar_backups,
             commands::rollback_jar,
             commands::list_jar_entries,
+            commands::list_jar_profiles,
+            commands::nearby_logs,
+            commands::read_log_path,
+            commands::check_update,
+            commands::download_update,
+            commands::apply_update,
             commands::read_jar_entry,
             commands::list_logs,
             commands::read_log,

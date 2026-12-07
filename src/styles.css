@@ -689,6 +689,13 @@ textarea {
   color: var(--primary);
   border-color: #dcdcfa;
 }
+/* 运行时启用的 profile */
+.chip.chip-profile {
+  background: #eaf7f2;
+  color: #1f8a63;
+  border-color: #cbe9dd;
+  font-weight: 600;
+}
 button.chip {
   cursor: pointer;
 }
@@ -1496,6 +1503,51 @@ textarea::placeholder {
 }
 .empty-mini.error {
   color: var(--red);
+}
+
+/* 日志目录为空时的排查提示 */
+.log-empty-hint {
+  margin: 0 8px 8px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: #fff8ec;
+  border: 1px solid #f7e2bd;
+  font-size: 11.4px;
+  line-height: 1.6;
+  color: #8a6a2f;
+  word-break: break-all;
+}
+.log-empty-hint p {
+  margin: 6px 0 0;
+}
+.log-empty-hint code.link-like {
+  cursor: pointer;
+  text-decoration: underline dotted;
+  color: var(--primary);
+}
+/* 附近日志分组标题 */
+.lf-section {
+  padding: 8px 9px 4px;
+  font-size: 10.6px;
+  color: var(--muted);
+  letter-spacing: 0.03em;
+}
+
+/* 更新说明 */
+.update-notes {
+  margin: 6px 0 0;
+  max-height: 168px;
+  overflow: auto;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: #f7f8fc;
+  border: 1px solid var(--line);
+  font-size: 11.6px;
+  line-height: 1.65;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
 }
 
 /* ============================ JAR 配置查看 ============================ */

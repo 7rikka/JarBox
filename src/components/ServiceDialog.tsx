@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { api } from "../api";
 import type { JdkConfig, Service } from "../types";
 import { Modal } from "./Modal";
 import { CubeIcon, FolderIcon, LinkIcon } from "./Icons";
-import { basename, dirname } from "../utils";
+import { basename, dirname, errText } from "../utils";
 
 export function ServiceDialog({
   initial,
@@ -14,6 +15,7 @@ export function ServiceDialog({
   onClose,
   onSubmit,
   onGoSettings,
+  notify,
 }: {
   initial?: Service | null;
   jdks: JdkConfig[];
@@ -23,6 +25,7 @@ export function ServiceDialog({
   onClose: () => void;
   onSubmit: (svc: Service, startAfter: boolean) => Promise<void>;
   onGoSettings: () => void;
+  notify: (msg: string, type?: "info" | "error") => void;
 }) {
   const isNew = !initial?.id;
   const [form, setForm] = useState<Service>(
@@ -33,6 +36,8 @@ export function ServiceDialog({
       jdkId: defaultJdk || jdks[0]?.id || "",
       jvmArgs: "",
       programArgs: "",
+      profile: "",
+      logDir: "",
       workDir: "",
       note: "",
       createdAt: "",
@@ -40,6 +45,9 @@ export function ServiceDialog({
   );
   const [busy, setBusy] = useState<"save" | "start" | null>(null);
   const [error, setError] = useState("");
+  /** 从 JAR 里探测到的 profile 列表 */
+  const [profiles, setProfiles] = useState<string[]>([]);
+  const [scanning, setScanning] = useState(false);
 
   useEffect(() => {
     if (!form.jdkId && (defaultJdk || jdks[0])) {
@@ -51,6 +59,47 @@ export function ServiceDialog({
     setForm((f) => ({ ...f, [k]: v }));
 
   const jdkOptions = useMemo(() => jdks, [jdks]);
+
+  /** 探测 JAR 里可用的 profile（文件名带 profile 的配置 + 主配置里写死的 active） */
+  async function detectProfiles() {
+    const jar = form.jarPath.trim();
+    if (!jar) {
+      notify("先选择 JAR 文件再检测", "error");
+      return;
+    }
+    setScanning(true);
+    try {
+      const list = await api.listJarProfiles(jar);
+      setProfiles(list);
+      if (!list.length) notify("这个包里没找到 profile 配置");
+      else notify(`找到 ${list.length} 个 profile：${list.join("、")}`);
+    } catch (e) {
+      notify(`检测 profile 失败：${errText(e)}`, "error");
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  // 选了 JAR 之后自动探测一次 profile
+  useEffect(() => {
+    const jar = form.jarPath.trim();
+    if (!jar || !/\.(jar|war)$/i.test(jar)) return;
+    let alive = true;
+    const t = setTimeout(() => {
+      api
+        .listJarProfiles(jar)
+        .then((list) => {
+          if (alive) setProfiles(list);
+        })
+        .catch(() => {
+          /* 探测失败不算错误，用户还能手动填 */
+        });
+    }, 400);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [form.jarPath]);
 
   async function pickJar() {
     const sel = await open({
@@ -72,6 +121,11 @@ export function ServiceDialog({
     if (typeof sel === "string") set("workDir", sel);
   }
 
+  async function pickLogDir() {
+    const sel = await open({ directory: true });
+    if (typeof sel === "string") set("logDir", sel);
+  }
+
   async function submit(startAfter: boolean) {
     setError("");
     if (!form.name.trim()) return setError("请填写服务名称");
@@ -87,6 +141,8 @@ export function ServiceDialog({
           jdkId: form.jdkId,
           jvmArgs: form.jvmArgs.trim(),
           programArgs: form.programArgs.trim(),
+          profile: form.profile.trim(),
+          logDir: form.logDir.trim(),
           workDir: form.workDir.trim(),
           note: form.note.trim(),
         },
@@ -192,6 +248,54 @@ export function ServiceDialog({
           {jdkOptions.length === 0 && (
             <div className="field-hint warn-text">还没有配置 JDK，请先在设置中添加。</div>
           )}
+        </div>
+
+        <div className="field">
+          <span>
+            运行 Profile <em className="hint-inline">如 dev / prod</em>
+          </span>
+          <div className="input-group">
+            <input
+              list="jarbox-profile-options"
+              value={form.profile}
+              placeholder="留空则用包里的默认配置"
+              onChange={(e) => set("profile", e.target.value)}
+            />
+            <datalist id="jarbox-profile-options">
+              {profiles.map((p) => (
+                <option key={p} value={p} />
+              ))}
+            </datalist>
+            <button className="btn ghost" onClick={() => void detectProfiles()} disabled={scanning}>
+              {scanning ? "检测中…" : "检测包内"}
+            </button>
+          </div>
+          <div className="field-hint">
+            {form.profile.trim()
+              ? `启动时自动带上 --spring.profiles.active=${form.profile.trim()}（参数里已有的同名项会被替换）`
+              : profiles.length
+                ? `包内发现 ${profiles.length} 个 profile：${profiles.join("、")}`
+                : "选好 JAR 后会自动扫描包里的 profile；Spring Boot 会读 application-{profile}.yml"}
+          </div>
+        </div>
+
+        <div className="field">
+          <span>
+            日志目录 <em className="hint-inline">留空则用 JAR 同级的 logs</em>
+          </span>
+          <div className="input-group">
+            <input
+              value={form.logDir}
+              placeholder={form.jarPath ? `${dirname(form.jarPath)}\\logs` : "服务日志所在目录"}
+              onChange={(e) => set("logDir", e.target.value)}
+            />
+            <button className="btn ghost" onClick={() => void pickLogDir()}>
+              选择
+            </button>
+          </div>
+          <div className="field-hint">
+            服务不是 JarBox 启动（日志写在别处）时，把真实目录填这里，日志窗口就能读到。
+          </div>
         </div>
 
         <div className="grid-2">

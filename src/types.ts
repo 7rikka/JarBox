@@ -11,6 +11,10 @@ export interface Service {
   jdkId: string;
   jvmArgs: string;
   programArgs: string;
+  /** 运行时启用的 profile（dev / prod 等），空表示用包里的默认配置 */
+  profile: string;
+  /** 自定义日志目录，空表示用 JAR 同级的 logs 目录 */
+  logDir: string;
   workDir: string;
   note: string;
   createdAt: string;
@@ -50,7 +54,36 @@ export interface Store {
   logSplitBySize: boolean;
   /** 按大小分割的阈值（MB） */
   logSplitSizeMb: number;
+  /** 界面缩放百分比：100 是标准大小 */
+  uiScale: number;
+  /** 打开日志查看器时默认显示多少行 */
+  logDefaultLines: number;
+  /** 启动时自动检查更新 */
+  autoCheckUpdate: boolean;
   defaultJdk: string;
+}
+
+/** 检查更新的结果 */
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  hasUpdate: boolean;
+  url: string;
+  notes: string;
+  publishedAt: string;
+  assetName: string;
+  assetUrl: string;
+  sha256: string;
+  size: number;
+  message: string;
+}
+
+/** 下载新版本的结果 */
+export interface UpdateDownload {
+  path: string;
+  size: number;
+  sha256: string;
+  verified: boolean;
 }
 
 /** 一个历史 JAR 备份 */
