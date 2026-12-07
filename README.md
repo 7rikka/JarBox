@@ -85,6 +85,13 @@
 
 本项目只提供便携版单文件，**不提供安装包**：没有安装向导，不写注册表卸载项，删除 exe 就是彻底卸载。配置和日志都放在 `%APPDATA%\com.jarbox.app` 与你自己指定的工作目录里，删 exe 不会丢配置。
 
+> **首次运行被 SmartScreen 拦住？**
+> 从 GitHub 下载的 exe 没有代码签名，Windows 会弹「已保护你的电脑 / 无法识别的应用」。
+> 这是因为文件名后带了「来自 Internet」的标记，不是程序有问题。
+> 处理方式任选其一：点「更多信息 → 仍要运行」；或者右键 exe → 属性 → 勾选「解除锁定」；
+> 或者在 PowerShell 里执行 `Unblock-File .\JarBox-1.0.3-portable.exe`。
+> 程序内「检查更新」下载的新版本是自己写入的，不带这个标记，不会弹窗。
+
 ### 从源码构建
 
 需要 Node.js 18+、Rust 工具链（stable，MSVC target）、Windows 的 WebView2 运行时（Win10/11 自带）。
