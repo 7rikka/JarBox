@@ -163,6 +163,13 @@ export interface LogFileInfo {
   endedAt: number;
 }
 
+/** 日志排查结果：找到的文件、搜过的目录、配置里写明但还不存在的路径 */
+export interface LogScan {
+  files: LogFileInfo[];
+  dirs: string[];
+  hints: string[];
+}
+
 export interface LogCounts {
   total: number;
   error: number;

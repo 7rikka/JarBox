@@ -2069,74 +2069,234 @@ pub async fn list_jar_profiles(jar_path: String) -> Result<Vec<String>, String> 
     jar::list_profiles(&jar_path)
 }
 
-/// 扫描 JAR 所在目录里可能的日志文件。
-/// 服务不是 JarBox 启动时（日志写在别处、或 nohup.out 这类文件），这里能帮着找到。
-#[tauri::command]
-pub async fn nearby_logs(jar_path: String, log_dir: String) -> Result<Vec<LogFileInfo>, String> {
-    Ok(scan_nearby_logs(&jar_path, &log_dir))
+/// 日志排查结果：找到的文件 + 搜过哪些目录 + JAR/参数里写明的日志路径
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogScan {
+    pub files: Vec<LogFileInfo>,
+    pub dirs: Vec<String>,
+    /// 配置或启动参数里写死、但文件还不存在的日志路径
+    pub hints: Vec<String>,
 }
 
-fn scan_nearby_logs(jar_path: &str, log_dir: &str) -> Vec<LogFileInfo> {
+/// 扫描可能的日志文件。服务不是 JarBox 启动时（接管来的进程、nohup.out 之类），
+/// 日志往往写在别处：JAR 配置里写死的 logging.file.name、进程自己的工作目录、
+/// 或者启动参数里的 -Dlogging.file.path。这里把这些线索都翻一遍。
+#[tauri::command]
+pub async fn nearby_logs(
+    jar_path: String,
+    log_dir: String,
+    work_dir: String,
+    pid: Option<u32>,
+) -> Result<LogScan, String> {
+    let (files, dirs, hints) = scan_nearby_logs(&jar_path, &log_dir, &work_dir, pid);
+    let mut missing: Vec<String> = Vec::new();
+    for h in hints {
+        if !Path::new(&h).is_file() && !missing.iter().any(|x| x == &h) {
+            missing.push(h);
+        }
+    }
+    Ok(LogScan {
+        files,
+        dirs: dirs
+            .into_iter()
+            .map(|d| d.to_string_lossy().to_string())
+            .collect(),
+        hints: missing,
+    })
+}
+
+/// 从命令行参数里抠日志路径：-Dlogging.file.name / --logging.file.path 等
+fn log_paths_from_args(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in args {
+        let lower = a.to_lowercase();
+        let hit = lower.starts_with("-dlogging.file")
+            || lower.starts_with("--logging.file")
+            || lower.starts_with("-dlog4j");
+        if !hit {
+            continue;
+        }
+        if let Some((_, v)) = a.split_once('=') {
+            let v = v.trim();
+            if !v.is_empty() && !v.contains("${") {
+                out.push(v.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn scan_nearby_logs(
+    jar_path: &str,
+    log_dir: &str,
+    work_dir: &str,
+    pid: Option<u32>,
+) -> (Vec<LogFileInfo>, Vec<PathBuf>, Vec<String>) {
     let jar = PathBuf::from(jar_path);
     let log_dir_path = PathBuf::from(log_dir);
+    let jar_dir = jar.parent().map(|p| p.to_path_buf());
+    let mut hint_list: Vec<String> = Vec::new();
+
+    // 候选目录（保持插入顺序，后面去重）
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(p) = jar.parent() {
-        dirs.push(p.to_path_buf());
+    let add_dir = |d: PathBuf, dirs: &mut Vec<PathBuf>| {
+        if d.is_dir() && !dirs.iter().any(|x| x == &d) {
+            dirs.push(d);
+        }
+    };
+    if let Some(d) = &jar_dir {
+        add_dir(d.clone(), &mut dirs);
+        add_dir(d.join("logs"), &mut dirs);
+        add_dir(d.join("log"), &mut dirs);
     }
     if let Some(p) = log_dir_path.parent() {
-        let p = p.to_path_buf();
-        if !dirs.contains(&p) {
-            dirs.push(p);
+        add_dir(p.to_path_buf(), &mut dirs);
+    }
+    for w in [work_dir, &format!("{work_dir}/logs"), &format!("{work_dir}/log")] {
+        if !w.trim().is_empty() {
+            add_dir(PathBuf::from(w), &mut dirs);
         }
     }
 
+    // 进程自己的线索：工作目录 + 启动参数里的日志路径
+    let mut explicit_files: Vec<PathBuf> = Vec::new();
+    if let (Some(pid), Ok(mut sys)) = (pid, sysinfo::System::new()) {
+        let target = sysinfo::Pid::from_u32(pid);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[target]),
+            true,
+            sysinfo::ProcessRefreshKind::everything(),
+        );
+        if let Some(p) = sys.process(target) {
+            if let Some(cwd) = p.cwd() {
+                let cwd = cwd.to_path_buf();
+                add_dir(cwd.clone(), &mut dirs);
+                add_dir(cwd.join("logs"), &mut dirs);
+                if let Some(up) = cwd.parent() {
+                    add_dir(up.join("logs"), &mut dirs);
+                }
+            }
+            let args: Vec<String> = p
+                .cmd()
+                .iter()
+                .map(|c| c.to_string_lossy().to_string())
+                .collect();
+            for hint in log_paths_from_args(&args) {
+                let pb = PathBuf::from(hint.replace('/', "\\"));
+                let abs = if pb.is_absolute() {
+                    pb
+                } else if let Some(d) = p.cwd() {
+                    d.join(pb)
+                } else {
+                    continue;
+                };
+                if abs.is_file() {
+                    explicit_files.push(abs.clone());
+                }
+                hint_list.push(abs.to_string_lossy().to_string());
+                if let Some(parent) = abs.parent() {
+                    add_dir(parent.to_path_buf(), &mut dirs);
+                }
+            }
+        }
+    }
+
+    // JAR 配置里写死的日志路径
+    for hint in jar::log_path_hints(jar_path) {
+        let pb = PathBuf::from(hint.replace('/', "\\"));
+        let abs = if pb.is_absolute() {
+            pb
+        } else if let Some(d) = &jar_dir {
+            d.join(pb)
+        } else {
+            continue;
+        };
+        if abs.is_file() {
+            explicit_files.push(abs.clone());
+        }
+        hint_list.push(abs.to_string_lossy().to_string());
+        // 配置里给的可能是文件也可能是目录
+        if abs.is_dir() {
+            add_dir(abs.clone(), &mut dirs);
+        } else if let Some(parent) = abs.parent() {
+            add_dir(parent.to_path_buf(), &mut dirs);
+        }
+    }
+
+    let age_limit_ms: i64 = 30 * 24 * 3600 * 1000;
+    let now_ms = chrono::Local::now().timestamp_millis();
     let mut out: Vec<LogFileInfo> = Vec::new();
-    for dir in dirs {
-        let entries = match fs::read_dir(&dir) {
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let take_file = |path: PathBuf, out: &mut Vec<LogFileInfo>, seen: &mut HashSet<String>| {
+        if !path.is_file() {
+            return;
+        }
+        // 已经在日志目录主列表里的不重复
+        if path.parent() == Some(log_dir_path.as_path()) {
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let lower = name.to_lowercase();
+        let looks_log = lower.ends_with(".log")
+            || lower.ends_with(".out")
+            || lower.ends_with(".err")
+            || lower
+                .rsplit_once(".log.")
+                .map(|(_, tail)| tail.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(false);
+        if !looks_log {
+            return;
+        }
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if modified > 0 && now_ms - modified > age_limit_ms {
+            return;
+        }
+        let key = path.to_string_lossy().to_lowercase();
+        if !seen.insert(key.clone()) {
+            return;
+        }
+        out.push(LogFileInfo {
+            name,
+            path: path.to_string_lossy().to_string(),
+            size: meta.len(),
+            modified,
+            is_current: false,
+            started_at: modified,
+            ended_at: modified,
+        });
+    };
+
+    // 显式命中的文件优先（配置里直接写了文件名）
+    for f in explicit_files {
+        take_file(f, &mut out, &mut seen);
+    }
+    for dir in &dirs {
+        let entries = match fs::read_dir(dir) {
             Ok(e) => e,
             Err(_) => continue,
         };
         for e in entries.flatten() {
-            let path = e.path();
-            if !path.is_file() {
-                continue;
-            }
-            // 日志目录里的文件由主列表负责，不重复
-            if path.parent() == Some(log_dir_path.as_path()) {
-                continue;
-            }
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let lower = name.to_lowercase();
-            if !(lower.ends_with(".log") || lower.ends_with(".out") || lower.ends_with(".err")) {
-                continue;
-            }
-            let meta = match e.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            out.push(LogFileInfo {
-                name,
-                path: path.to_string_lossy().to_string(),
-                size: meta.len(),
-                modified,
-                is_current: false,
-                started_at: modified,
-                ended_at: modified,
-            });
+            take_file(e.path(), &mut out, &mut seen);
         }
     }
+
     out.sort_by(|a, b| b.modified.cmp(&a.modified));
     out.truncate(40);
-    out
+    (out, dirs, hint_list)
 }
 
 // ---------------------------------------------------------------------------

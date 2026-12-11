@@ -16,7 +16,7 @@
 
 基于 Tauri v2（Rust）+ React 构建，发行物只有一个约 8 MB 的免安装 exe，不需要除 JRE 之外的任何额外依赖。
 
-当前版本 `1.0.3`，以 [MIT 许可](LICENSE)发布。
+当前版本 `1.0.4`，以 [MIT 许可](LICENSE)发布。
 
 ![服务列表](docs/screenshots/services.png)
 
@@ -77,7 +77,7 @@
 
 ### 直接使用
 
-1. 下载 `JarBox-1.0.3-portable.exe`（或从源码构建后取 `jarbox.exe`）。
+1. 下载 `JarBox-1.0.4-portable.exe`（或从源码构建后取 `jarbox.exe`）。
 2. 双击运行 —— 免安装，可以放在任意目录，比如 `D:\jarbox\`。
 3. 打开「设置」，配置工作目录和至少一个 JDK。
 4. 回到服务列表，点「导入 JAR」或把 JAR 拖进窗口。
@@ -89,7 +89,7 @@
 > 从 GitHub 下载的 exe 没有代码签名，Windows 会弹「已保护你的电脑 / 无法识别的应用」。
 > 这是因为文件名后带了「来自 Internet」的标记，不是程序有问题。
 > 处理方式任选其一：点「更多信息 → 仍要运行」；或者右键 exe → 属性 → 勾选「解除锁定」；
-> 或者在 PowerShell 里执行 `Unblock-File .\JarBox-1.0.3-portable.exe`。
+> 或者在 PowerShell 里执行 `Unblock-File .\JarBox-1.0.4-portable.exe`。
 > 程序内「检查更新」下载的新版本是自己写入的，不带这个标记，不会弹窗。
 
 ### 从源码构建

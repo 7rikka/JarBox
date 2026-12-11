@@ -8,6 +8,7 @@ import type {
   JavaInfo,
   JdkConfig,
   LogFileInfo,
+  LogScan,
   LogResult,
   ReplaceResult,
   SaveResult,
@@ -72,8 +73,8 @@ export const api = {
   /** 探测 JAR 里可用的 Spring profile */
   listJarProfiles: (jarPath: string) => invoke<string[]>("list_jar_profiles", { jarPath }),
   /** 扫描 JAR 附近可能存在的日志文件 */
-  nearbyLogs: (jarPath: string, logDir: string) =>
-    invoke<LogFileInfo[]>("nearby_logs", { jarPath, logDir }),
+  nearbyLogs: (jarPath: string, logDir: string, workDir: string, pid?: number | null) =>
+    invoke<LogScan>("nearby_logs", { jarPath, logDir, workDir, pid: pid ?? null }),
   /** 读取日志目录之外的日志文件 */
   readLogPath: (p: {
     path: string;

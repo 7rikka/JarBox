@@ -257,6 +257,140 @@ pub fn list_profiles(path: &str) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
+/// 从配置文件文本里读日志路径：支持 properties 的 `logging.file.name=`,
+/// yml 里 `logging: → file: → name/path` 的嵌套写法，以及 logback 的 `<file>`。
+fn parse_log_paths(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |v: &str| {
+        let v = v.trim().trim_matches(|c| c == '"' || c == '\'' || c == ';').trim();
+        if v.is_empty() || v.contains("${") {
+            return;
+        }
+        if !out.iter().any(|x| x == v) {
+            out.push(v.to_string());
+        }
+    };
+
+    // 嵌套层级：logging → file
+    let mut logging_indent: Option<usize> = None;
+    let mut file_indent: Option<usize> = None;
+
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+
+        // properties 的 key=value，以及 yml 里偶尔出现的点号写法
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("logging.file.name")
+            || lower.starts_with("logging.file.path")
+            || (lower.starts_with("logging.file")
+                && (lower.contains('=') || lower.starts_with("logging.file:")))
+        {
+            if let Some((_, v)) = trimmed.split_once(['=', ':']) {
+                push(v);
+            }
+            continue;
+        }
+
+        // logback.xml
+        if lower.contains("<file>") {
+            if let Some(v) = trimmed
+                .split("<file>")
+                .nth(1)
+                .and_then(|s| s.split("</file>").next())
+            {
+                push(v);
+            }
+            continue;
+        }
+
+        if trimmed == "logging:" || trimmed.starts_with("logging: ") {
+            logging_indent = Some(indent);
+            file_indent = None;
+            let rest = trimmed.trim_start_matches("logging:").trim();
+            if !rest.is_empty() {
+                continue;
+            }
+            continue;
+        }
+        match logging_indent {
+            Some(li) => {
+                if indent <= li {
+                    logging_indent = None;
+                    file_indent = None;
+                    continue;
+                }
+                if trimmed.starts_with("file:") {
+                    let rest = trimmed.trim_start_matches("file:").trim();
+                    if !rest.is_empty() {
+                        push(rest);
+                        file_indent = None;
+                    } else {
+                        file_indent = Some(indent);
+                    }
+                    continue;
+                }
+                if let Some(fi) = file_indent {
+                    if indent <= fi {
+                        file_indent = None;
+                        continue;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        let k = k.trim().to_lowercase();
+                        if k == "name" || k == "path" {
+                            push(v);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// 从 JAR 的配置里推断日志文件路径。服务不是 JarBox 启动时，这是最可靠的线索：
+/// 运维一般会在 application.yml 或启动参数里写死 logging.file.name。
+pub fn log_path_hints(jar_path: &str) -> Vec<String> {
+    let entries = match list_entries(jar_path) {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for e in entries {
+        if e.is_dir {
+            continue;
+        }
+        let lower = e.name.to_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or("");
+        let want = (base.starts_with("application")
+            || base.starts_with("bootstrap")
+            || base.starts_with("logback")
+            || base.starts_with("log4j"))
+            && (base.ends_with(".yml")
+                || base.ends_with(".yaml")
+                || base.ends_with(".properties")
+                || base.ends_with(".xml"));
+        if !want {
+            continue;
+        }
+        let text = match read_entry(jar_path, &e.name, 256 * 1024) {
+            Ok(c) if !c.binary => c.content,
+            _ => continue,
+        };
+        for v in parse_log_paths(&text) {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +491,51 @@ mod tests {
         let profiles = list_profiles(path.to_str().unwrap()).unwrap();
         assert!(profiles.contains(&"dev".to_string()), "{:?}", profiles);
         assert!(profiles.contains(&"prod".to_string()), "{:?}", profiles);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reads_log_paths_from_properties_and_yml() {
+        // properties 的两种写法
+        let props = "logging.file.name=D:\\\\logs\\\\crm.log\nlogging.file.path=./logs\n";
+        let got = parse_log_paths(props);
+        assert!(got.iter().any(|p| p.ends_with("crm.log")), "{:?}", got);
+        assert!(got.iter().any(|p| p == "./logs"), "{:?}", got);
+
+        // yml 的嵌套写法
+        let yml = "server:\n  port: 8080\nlogging:\n  file:\n    name: /var/log/app/crm.log\n  level:\n    root: info\n";
+        let got = parse_log_paths(yml);
+        assert_eq!(got, vec!["/var/log/app/crm.log".to_string()], "{:?}", got);
+
+        // file 直接给路径（logging.file: xxx）
+        let inline = "logging:\n  file: ./out/app.log\n";
+        assert_eq!(parse_log_paths(inline), vec!["./out/app.log".to_string()]);
+
+        // 占位符不猜
+        assert!(parse_log_paths("logging.file.name=${LOG_DIR}/app.log").is_empty());
+    }
+
+    #[test]
+    fn finds_log_paths_inside_a_jar() {
+        let path = std::env::temp_dir().join(format!("jarbox-log-{}.jar", uuid::Uuid::new_v4()));
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("BOOT-INF/classes/application.yml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zw,
+                b"logging:\n  file:\n    name: D:\\\\jarbox\\\\hz\\\\logs\\\\crm.log\n",
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let hints = log_path_hints(path.to_str().unwrap());
+        assert!(
+            hints.iter().any(|p| p.ends_with("crm.log")),
+            "{:?}",
+            hints
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

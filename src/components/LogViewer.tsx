@@ -63,6 +63,9 @@ export function LogViewer({
   /** 日志目录之外找到的日志（如 nohup.out），选中后按完整路径读 */
   const [external, setExternal] = useState("");
   const [nearby, setNearby] = useState<LogFileInfo[]>([]);
+  /** 排查时搜过哪些目录、配置里写明但还不存在的日志路径 */
+  const [scanDirs, setScanDirs] = useState<string[]>([]);
+  const [scanHints, setScanHints] = useState<string[]>([]);
   const [keyword, setKeyword] = useState("");
   const [applied, setApplied] = useState("");
   const [levels, setLevels] = useState<string[]>([]);
@@ -90,21 +93,35 @@ export function LogViewer({
         const cur = list.find((f) => f.isCurrent) || list[0];
         return cur ? cur.name : "";
       });
-      // 日志目录里啥都没有时，到 JAR 附近找找看有没有别的日志文件
+      // 日志目录里啥都没有时，按进程工作目录、JAR 配置里的 logging.file 等线索再找一遍
       if (!list.length) {
         try {
-          setNearby(await api.nearbyLogs(service.jarPath, service.logDir));
+          const scan = await api.nearbyLogs(
+            service.jarPath,
+            service.logDir,
+            service.workDir,
+            service.pid
+          );
+          setNearby(scan.files);
+          setScanDirs(scan.dirs || []);
+          setScanHints(scan.hints || []);
+          // 找到了就直接打开最新的那个，省得用户再点一次
+          if (scan.files.length) setExternal((prev) => prev || scan.files[0].path);
         } catch {
           setNearby([]);
+          setScanDirs([]);
+          setScanHints([]);
         }
       } else {
         setNearby([]);
+        setScanDirs([]);
+        setScanHints([]);
       }
       setError("");
     } catch (e) {
       setError(String(e));
     }
-  }, [service.id, service.jarPath, service.logDir]);
+  }, [service.id, service.jarPath, service.logDir, service.workDir, service.pid]);
 
   useEffect(() => {
     void loadFiles();
@@ -294,7 +311,7 @@ export function LogViewer({
               </>
             )}
           </div>
-          {files.length === 0 && (
+          {files.length === 0 && nearby.length === 0 && (
             <div className="log-empty-hint">
               <div>
                 JarBox 找日志的目录：
@@ -313,8 +330,37 @@ export function LogViewer({
                   {service.logDir}
                 </code>
               </div>
+              {scanHints.length > 0 ? (
+                <p>
+                  JAR 配置里写着日志会写到下面这些位置，但文件还不存在——服务可能压根没开文件日志：
+                  {scanHints.map((h) => (
+                    <code
+                      key={h}
+                      className="link-like"
+                      title="点击复制"
+                      style={{ display: "block", marginTop: 4 }}
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(h);
+                          notify("路径已复制");
+                        } catch {
+                          notify("复制失败", "error");
+                        }
+                      }}
+                    >
+                      {h}
+                    </code>
+                  ))}
+                </p>
+              ) : (
+                <p>
+                  已经顺着进程工作目录、启动参数和 JAR 配置里的 logging.file 找过{" "}
+                  {scanDirs.length || "几"} 个目录，都没有可读的日志文件。
+                </p>
+              )}
               <p>
-                服务不是 JarBox 启动时，日志会写到别处。可以在服务配置里把「日志目录」指向真实位置。
+                服务不是 JarBox 启动时，输出可能只进了控制台。可以把「日志目录」指向真实位置，
+                或者用 JarBox 重启一次服务，让它来接管输出。
               </p>
             </div>
           )}
