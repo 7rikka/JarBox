@@ -1,5 +1,6 @@
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { api } from "./api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./styles.css";
 
@@ -31,4 +32,17 @@ if (!internals || !internals.metadata) {
       <App />
     </ErrorBoundary>
   );
+
+  // 界面心跳：每 2 秒告诉后端「界面还活着」。渲染进程崩溃或主线程卡死时心跳会中断，
+  // 后端看门狗十几秒内自动重载页面/重建窗口，不用人工去任务管理器强杀。
+  // 放在 React 之外，即使界面树挂了心跳也照常发。
+  const beat = () => {
+    void api.heartbeat().catch(() => {});
+  };
+  beat();
+  setInterval(beat, 2000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) beat();
+  });
+  window.addEventListener("focus", beat);
 }

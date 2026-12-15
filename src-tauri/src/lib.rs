@@ -1,6 +1,7 @@
 mod autostart;
 mod commands;
 mod focus;
+mod heal;
 mod jar;
 mod model;
 mod port;
@@ -15,6 +16,11 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WindowEvent};
 use uuid::Uuid;
+
+/// 在 `run()` 之前调用：清掉上次被强杀残留的 WebView2 进程与坏缓存，避免启动白屏
+pub fn prepare_launch() {
+    heal::prepare_launch();
+}
 
 fn show_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -42,9 +48,10 @@ fn bring_to_front(app: &AppHandle) {
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "打开主界面", true, None::<&str>)?;
+    let reload = MenuItem::with_id(app, "reload", "重新加载界面", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "退出 JarBox", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &reload, &sep, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("jarbox-tray")
         .tooltip("JarBox · JAR 服务管理器")
@@ -58,6 +65,16 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     builder
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main(app),
+            "reload" => {
+                // 菜单事件在主线程上回调；重建窗口要放到独立线程，避免阻塞事件循环
+                let handle = app.clone();
+                heal::log("托盘菜单：重新加载界面");
+                std::thread::spawn(move || {
+                    if let Err(e) = heal::rebuild_main_window(&handle) {
+                        heal::log(&format!("托盘菜单重建窗口失败: {}", e));
+                    }
+                });
+            }
             "quit" => {
                 // 先记录退出时的运行状态，下次启动按它恢复
                 {
@@ -93,7 +110,17 @@ pub fn run() {
         // 第二个进程会在这里通知已运行的实例然后自行退出，绝不会走到 setup，
         // 所以不会重复加载配置、也不会重复认领 Java 进程。
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            bring_to_front(app);
+            // 已有实例的界面还活着：把窗口唤到前台即可。
+            // 如果它的界面已经没有心跳（白屏/假死），顺手触发自愈，而不是把坏窗口唤到前台了事。
+            if heal::ui_unresponsive(app) {
+                let handle = app.clone();
+                heal::log("再次启动时发现已有界面无响应，触发自愈");
+                std::thread::spawn(move || {
+                    let _ = heal::rebuild_main_window(&handle);
+                });
+            } else {
+                bring_to_front(app);
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
@@ -134,7 +161,13 @@ pub fn run() {
                 data_dir,
                 sys: Mutex::new(sysinfo::System::new().ok()),
                 ports: Mutex::new(HashMap::new()),
+                ui_beat: Mutex::new(std::time::Instant::now()),
             });
+
+            // 记下「本次会话正常启动」；正常退出时删除，下次启动看到它还在就知道上次是被强杀的
+            heal::mark_session_started();
+            // 界面看门狗：前端心跳中断（渲染进程崩溃/界面假死）时自动重载或重建窗口
+            heal::spawn_watchdog(app.handle().clone());
 
             // 开机自启：与配置保持同步（release 构建生效）
             let _ = commands::apply_autostart(app.handle(), autostart);
@@ -234,7 +267,21 @@ pub fn run() {
             commands::set_autostart,
             commands::quit_app,
             commands::open_data_dir,
+            commands::ui_heartbeat,
         ])
-        .run(tauri::generate_context!())
-        .expect("JarBox 启动失败");
+        .build(tauri::generate_context!())
+        .expect("JarBox 启动失败")
+        .run(|_app, event| match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                // 自愈重建窗口时会先销毁最后一个窗口，默认会触发退出，这里拦住；
+                // 显式退出（托盘退出 / app.exit）带退出码，不拦。
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+            // 正常退出（托盘退出、应用内退出、自更新重启）时清掉会话标记；
+            // 被任务管理器强杀不会走到这里，下次启动会按「非正常退出」清理 WebView2 缓存
+            tauri::RunEvent::Exit => heal::mark_clean_exit(),
+            _ => {}
+        });
 }

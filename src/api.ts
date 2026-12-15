@@ -94,6 +94,8 @@ export const api = {
   setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
   quitApp: () => invoke<void>("quit_app"),
   openDataDir: () => invoke<void>("open_data_dir"),
+  /** 界面心跳：告诉后端界面还活着，渲染进程崩溃/卡死时后端会自动重载或重建窗口 */
+  heartbeat: () => invoke<void>("ui_heartbeat"),
   /** 查有没有新版本 */
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   /** 下载新版本（便携版 exe） */

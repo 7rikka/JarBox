@@ -193,6 +193,8 @@ pub struct AppState {
     pub sys: Mutex<Option<sysinfo::System>>,
     /// 已识别出的端口缓存：服务 id -> (本次启动时间, 日志文件, 端口)
     pub ports: Mutex<HashMap<String, (i64, PathBuf, u16)>>,
+    /// 前端界面最后一次心跳时间；界面看门狗据此判断界面是否还活着
+    pub ui_beat: Mutex<std::time::Instant>,
 }
 
 impl AppState {

@@ -2542,6 +2542,15 @@ pub async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
     Ok(())
 }
 
+/// 前端界面心跳：主界面每 2 秒调一次，看门狗（heal.rs）据此判断界面是否还活着
+#[tauri::command]
+pub async fn ui_heartbeat(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut beat) = state.ui_beat.lock() {
+        *beat = std::time::Instant::now();
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
     proc::reveal(&state.data_dir.to_string_lossy())
